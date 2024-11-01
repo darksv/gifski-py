@@ -88,8 +88,8 @@ fn get_result(handle: &mut Handle) -> PyResult<PyObject> {
         let handle = handle.handle.take().unwrap();
         let result = handle.join().unwrap();
         match result {
-            Ok(result) => Ok(PyBytes::new(py, &result).into_py()),
-            Err(e) => Err(PyRuntimeError::new_err("some error"))
+            Ok(result) => Ok(PyBytes::new(py, &result).into_py(py)),
+            Err(e) => Err(PyRuntimeError::new_err(e))
         }
     } else {
         Ok(PyBool::new(py, false).into())
