@@ -5,7 +5,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes};
 
 // unsendable: the collector and the channel are used from the thread that made them
-#[pyclass(unsendable)]
+#[pyclass(unsendable, module = "gifski")]
 struct Handle {
     handle: Option<JoinHandle<Result<Box<[u8]>, ()>>>,
     is_ready: std::sync::mpsc::Receiver<()>,
@@ -132,6 +132,7 @@ fn wait_result(py: Python<'_>, handle: &mut Handle) -> PyResult<Py<PyAny>> {
 
 #[pymodule(name = "gifski")]
 fn gifski_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<Handle>()?;
     m.add_function(wrap_pyfunction!(new_encoder, m)?)?;
     m.add_function(wrap_pyfunction!(add_frame, m)?)?;
     m.add_function(wrap_pyfunction!(finish, m)?)?;
