@@ -1,6 +1,6 @@
 use std::thread::JoinHandle;
 
-use pyo3::exceptions::PyRuntimeError;
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes};
 
@@ -16,17 +16,46 @@ struct Handle {
     frames: usize,
 }
 
+fn check_quality(name: &str, value: u8) -> PyResult<u8> {
+    if (1..=100).contains(&value) {
+        Ok(value)
+    } else {
+        Err(PyValueError::new_err(format!("{name} must be 1-100, got {value}")))
+    }
+}
+
+/// A new encoder of `width` x `height` frames. `quality` (1-100) is the quality of the colours, `fast` encodes
+/// faster at a lower quality; `lossy_quality` and `motion_quality` (1-100, default: `quality`) allow lossy
+/// compression and lower the quality of moving parts - both make the file smaller. None when gifski refuses the
+/// settings (e.g. a too large size).
 #[pyfunction]
-fn new_encoder(width: u32, height: u32) -> Option<Handle> {
+#[pyo3(signature = (width, height, quality = 100, fast = false, lossy_quality = None, motion_quality = None))]
+#[allow(deprecated)] // gifski's setters of the extra settings, "will be in Settings eventually"
+fn new_encoder(
+    width: u32,
+    height: u32,
+    quality: u8,
+    fast: bool,
+    lossy_quality: Option<u8>,
+    motion_quality: Option<u8>,
+) -> PyResult<Option<Handle>> {
     let settings = ::gifski::Settings {
         width: Some(width),
         height: Some(height),
-        quality: 100,
+        quality: check_quality("quality", quality)?,
         repeat: ::gifski::Repeat::Infinite,
-        fast: false,
+        fast,
     };
 
-    let (collector, writer) = ::gifski::new(settings).ok()?;
+    let Ok((collector, mut writer)) = ::gifski::new(settings) else {
+        return Ok(None);
+    };
+    if let Some(value) = lossy_quality {
+        writer.set_lossy_quality(check_quality("lossy_quality", value)?);
+    }
+    if let Some(value) = motion_quality {
+        writer.set_motion_quality(check_quality("motion_quality", value)?);
+    }
     let (tx, rx) = std::sync::mpsc::channel();
     let handle = std::thread::spawn(move || -> Result<_, ()> {
         let mut reporter = ::gifski::progress::NoProgress {};
@@ -36,7 +65,7 @@ fn new_encoder(width: u32, height: u32) -> Option<Handle> {
         Ok(encoded.into_boxed_slice())
     });
 
-    Some(Handle {
+    Ok(Some(Handle {
         handle: Some(handle),
         is_ready: rx,
         collector: Some(collector),
@@ -44,7 +73,7 @@ fn new_encoder(width: u32, height: u32) -> Option<Handle> {
         height,
         pts: 0.0,
         frames: 0,
-    })
+    }))
 }
 
 #[pyfunction]
@@ -91,11 +120,22 @@ fn get_result(py: Python<'_>, handle: &mut Handle) -> PyResult<Py<PyAny>> {
     }
 }
 
+/// The encoded GIF, waiting for it (after `finish`) without holding the GIL - instead of polling `get_result`.
+#[pyfunction]
+fn wait_result(py: Python<'_>, handle: &mut Handle) -> PyResult<Py<PyAny>> {
+    let thread = handle.handle.take().ok_or_else(|| PyRuntimeError::new_err("the result was already taken"))?;
+    match py.detach(move || thread.join()) {
+        Ok(Ok(result)) => Ok(PyBytes::new(py, &result).into_any().unbind()),
+        _ => Err(PyRuntimeError::new_err("encoding failed")),
+    }
+}
+
 #[pymodule(name = "gifski")]
 fn gifski_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(new_encoder, m)?)?;
     m.add_function(wrap_pyfunction!(add_frame, m)?)?;
     m.add_function(wrap_pyfunction!(finish, m)?)?;
     m.add_function(wrap_pyfunction!(get_result, m)?)?;
+    m.add_function(wrap_pyfunction!(wait_result, m)?)?;
     Ok(())
 }
