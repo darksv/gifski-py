@@ -8,7 +8,6 @@ use pyo3::types::{PyBool, PyBytes};
 #[pyclass(unsendable, module = "gifski")]
 struct Handle {
     handle: Option<JoinHandle<Result<Box<[u8]>, ()>>>,
-    is_ready: std::sync::mpsc::Receiver<()>,
     collector: Option<::gifski::Collector>,
     width: u32,
     height: u32,
@@ -20,7 +19,9 @@ fn check_quality(name: &str, value: u8) -> PyResult<u8> {
     if (1..=100).contains(&value) {
         Ok(value)
     } else {
-        Err(PyValueError::new_err(format!("{name} must be 1-100, got {value}")))
+        Err(PyValueError::new_err(format!(
+            "{name} must be 1-100, got {value}"
+        )))
     }
 }
 
@@ -56,18 +57,15 @@ fn new_encoder(
     if let Some(value) = motion_quality {
         writer.set_motion_quality(check_quality("motion_quality", value)?);
     }
-    let (tx, rx) = std::sync::mpsc::channel();
     let handle = std::thread::spawn(move || -> Result<_, ()> {
         let mut reporter = ::gifski::progress::NoProgress {};
         let mut encoded = Vec::new();
         writer.write(&mut encoded, &mut reporter).map_err(|_| ())?;
-        tx.send(()).unwrap();
         Ok(encoded.into_boxed_slice())
     });
 
     Ok(Some(Handle {
         handle: Some(handle),
-        is_ready: rx,
         collector: Some(collector),
         width,
         height,
@@ -76,58 +74,86 @@ fn new_encoder(
     }))
 }
 
-#[pyfunction]
-fn add_frame(handle: &mut Handle, data: &Bound<'_, PyBytes>, duration: f64) {
-    let data = data.as_bytes();
-    assert_eq!(data.len(), handle.width as usize * handle.height as usize * 4);
-    assert!(handle.collector.is_some());
+fn already_finished() -> PyErr {
+    PyRuntimeError::new_err("the encoder was already finished")
+}
 
-    let image = data
-        .chunks_exact(4)
-        .map(|pix| rgb::RGBA8::new(pix[0], pix[1], pix[2], pix[3]))
-        .collect();
-
-    let img = imgref::ImgVec::new(
-        image,
-        handle.width as usize,
-        handle.height as usize,
-    );
-    handle.collector.as_mut().unwrap().add_frame_rgba(
-        handle.frames,
-        img,
-        handle.pts,
-    ).unwrap();
-    handle.pts += duration;
-    handle.frames += 1;
+/// The GIF the encoding thread made; an error when it failed (or panicked).
+fn take_result(py: Python<'_>, handle: &mut Handle, wait: bool) -> PyResult<Py<PyAny>> {
+    let thread = handle
+        .handle
+        .take()
+        .ok_or_else(|| PyRuntimeError::new_err("the result was already taken"))?;
+    let result = if wait {
+        py.detach(move || thread.join())
+    } else {
+        thread.join()
+    };
+    match result {
+        Ok(Ok(gif)) => Ok(PyBytes::new(py, &gif).into_any().unbind()),
+        _ => Err(PyRuntimeError::new_err("encoding failed")),
+    }
 }
 
 #[pyfunction]
-fn finish(handle: &mut Handle) {
-    handle.collector.take().unwrap();
+fn add_frame(handle: &mut Handle, data: &Bound<'_, PyBytes>, duration: f64) -> PyResult<()> {
+    let data = data.as_bytes();
+    let (width, height) = (handle.width as usize, handle.height as usize);
+    if data.len() != width * height * 4 {
+        return Err(PyValueError::new_err(format!(
+            "a {width}x{height} frame takes {} bytes, got {}",
+            width * height * 4,
+            data.len()
+        )));
+    }
+    if !(duration.is_finite() && duration >= 0.0) {
+        return Err(PyValueError::new_err(format!(
+            "duration must be a number of seconds >= 0, got {duration}"
+        )));
+    }
+    let collector = handle.collector.as_mut().ok_or_else(already_finished)?;
+
+    let image = data
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&[r, g, b, a]| rgb::RGBA8::new(r, g, b, a))
+        .collect();
+    let img = imgref::ImgVec::new(image, width, height);
+    collector
+        .add_frame_rgba(handle.frames, img, handle.pts)
+        .map_err(|e| PyRuntimeError::new_err(format!("encoding failed: {e}")))?;
+    handle.pts += duration;
+    handle.frames += 1;
+    Ok(())
+}
+
+#[pyfunction]
+fn finish(handle: &mut Handle) -> PyResult<()> {
+    handle.collector.take().ok_or_else(already_finished)?;
+    Ok(())
 }
 
 #[pyfunction]
 fn get_result(py: Python<'_>, handle: &mut Handle) -> PyResult<Py<PyAny>> {
-    if handle.is_ready.try_recv().is_ok() {
-        let handle = handle.handle.take().unwrap();
-        let result = handle.join().unwrap();
-        match result {
-            Ok(result) => Ok(PyBytes::new(py, &result).into_any().unbind()),
-            Err(()) => Err(PyRuntimeError::new_err("encoding failed")),
-        }
-    } else {
-        Ok(PyBool::new(py, false).to_owned().into_any().unbind())
+    if handle
+        .handle
+        .as_ref()
+        .is_some_and(|thread| !thread.is_finished())
+    {
+        return Ok(PyBool::new(py, false).to_owned().into_any().unbind());
     }
+    take_result(py, handle, false)
 }
 
 /// The encoded GIF, waiting for it (after `finish`) without holding the GIL - instead of polling `get_result`.
 #[pyfunction]
 fn wait_result(py: Python<'_>, handle: &mut Handle) -> PyResult<Py<PyAny>> {
-    let thread = handle.handle.take().ok_or_else(|| PyRuntimeError::new_err("the result was already taken"))?;
-    match py.detach(move || thread.join()) {
-        Ok(Ok(result)) => Ok(PyBytes::new(py, &result).into_any().unbind()),
-        _ => Err(PyRuntimeError::new_err("encoding failed")),
+    // the encoder waits for frames until `finish`: waiting for it before would never end
+    if handle.collector.is_some() && handle.handle.is_some() {
+        return Err(PyRuntimeError::new_err("the encoder is not finished"));
     }
+    take_result(py, handle, true)
 }
 
 #[pymodule(name = "gifski")]
