@@ -1,15 +1,15 @@
 use std::thread::JoinHandle;
 
+use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes};
-use pyo3::wrap_pyfunction;
-use pyo3::exceptions::PyRuntimeError;
 
-#[pyclass]
+// unsendable: the collector and the channel are used from the thread that made them
+#[pyclass(unsendable)]
 struct Handle {
     handle: Option<JoinHandle<Result<Box<[u8]>, ()>>>,
     is_ready: std::sync::mpsc::Receiver<()>,
-    collector: Option<gifski::Collector>,
+    collector: Option<::gifski::Collector>,
     width: u32,
     height: u32,
     pts: f64,
@@ -18,18 +18,18 @@ struct Handle {
 
 #[pyfunction]
 fn new_encoder(width: u32, height: u32) -> Option<Handle> {
-    let settings = gifski::Settings {
+    let settings = ::gifski::Settings {
         width: Some(width),
         height: Some(height),
         quality: 100,
-        repeat: gifski::Repeat::Infinite,
+        repeat: ::gifski::Repeat::Infinite,
         fast: false,
     };
 
-    let (collector, writer) = gifski::new(settings).ok()?;
+    let (collector, writer) = ::gifski::new(settings).ok()?;
     let (tx, rx) = std::sync::mpsc::channel();
     let handle = std::thread::spawn(move || -> Result<_, ()> {
-        let mut reporter = gifski::progress::NoProgress {};
+        let mut reporter = ::gifski::progress::NoProgress {};
         let mut encoded = Vec::new();
         writer.write(&mut encoded, &mut reporter).map_err(|_| ())?;
         tx.send(()).unwrap();
@@ -48,10 +48,8 @@ fn new_encoder(width: u32, height: u32) -> Option<Handle> {
 }
 
 #[pyfunction]
-fn add_frame(handle: &mut Handle, data: PyObject, duration: f64) {
-    let gil = Python::acquire_gil();
-    let py = gil.python();
-    let data = data.cast_as::<PyBytes>(py).unwrap().as_bytes();
+fn add_frame(handle: &mut Handle, data: &Bound<'_, PyBytes>, duration: f64) {
+    let data = data.as_bytes();
     assert_eq!(data.len(), handle.width as usize * handle.height as usize * 4);
     assert!(handle.collector.is_some());
 
@@ -80,27 +78,24 @@ fn finish(handle: &mut Handle) {
 }
 
 #[pyfunction]
-fn get_result(handle: &mut Handle) -> PyResult<PyObject> {
-    let gil = Python::acquire_gil();
-    let py = gil.python();
-
+fn get_result(py: Python<'_>, handle: &mut Handle) -> PyResult<Py<PyAny>> {
     if handle.is_ready.try_recv().is_ok() {
         let handle = handle.handle.take().unwrap();
         let result = handle.join().unwrap();
         match result {
-            Ok(result) => Ok(PyBytes::new(py, &result).into_py(py)),
-            Err(e) => Err(PyRuntimeError::new_err(e))
+            Ok(result) => Ok(PyBytes::new(py, &result).into_any().unbind()),
+            Err(()) => Err(PyRuntimeError::new_err("encoding failed")),
         }
     } else {
-        Ok(PyBool::new(py, false).into())
+        Ok(PyBool::new(py, false).to_owned().into_any().unbind())
     }
 }
 
-#[pymodule]
-fn gifski(_py: Python, m: &PyModule) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(new_encoder, m)?).unwrap();
-    m.add_function(wrap_pyfunction!(add_frame, m)?).unwrap();
-    m.add_function(wrap_pyfunction!(finish, m)?).unwrap();
-    m.add_function(wrap_pyfunction!(get_result, m)?).unwrap();
+#[pymodule(name = "gifski")]
+fn gifski_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(new_encoder, m)?)?;
+    m.add_function(wrap_pyfunction!(add_frame, m)?)?;
+    m.add_function(wrap_pyfunction!(finish, m)?)?;
+    m.add_function(wrap_pyfunction!(get_result, m)?)?;
     Ok(())
 }

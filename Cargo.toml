@@ -2,10 +2,10 @@
 name = "gifski-py"
 version = "0.1.0"
 authors = ["darksv <darek969-12@o2.pl>"]
-edition = "2018"
+edition = "2021"
 
 [dependencies]
-pyo3 = { version = "0.13.2", features = ["extension-module"] }
+pyo3 = { version = "0.30.1", features = ["extension-module"] }
 gifski = "1.4.0-alpha.1"
 imgref = "1.7.1"
 rgb = "0.8.25"
